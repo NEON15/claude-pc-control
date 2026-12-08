@@ -14,12 +14,15 @@ if (Test-Path (Join-Path $bin 'pcctl.exe')) { & (Join-Path $bin 'pcctl.exe') qui
 $common = @(
   '/nologo', '/optimize+', "/lib:$wpf",
   '/r:PresentationFramework.dll', '/r:PresentationCore.dll', '/r:WindowsBase.dll', '/r:System.Xaml.dll',
-  '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',
+  '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll',
+  '/r:UIAutomationClient.dll', '/r:UIAutomationTypes.dll',
   "/win32manifest:$root\src\app.manifest",
-  "$root\src\ClaudePcControl.cs"
+  "$root\src\ClaudePcControl.cs", "$root\src\Win.cs", "$root\src\GhostMcp.cs"
 )
-& $csc /target:winexe "/out:$bin\ClaudePcControl.exe" @common
+& $csc /target:winexe /main:ClaudePcControl.Program "/out:$bin\ClaudePcControl.exe" @common
 if ($LASTEXITCODE) { throw 'overlay build failed' }
-& $csc /target:exe "/out:$bin\pcctl.exe" @common
+& $csc /target:exe /main:ClaudePcControl.Program "/out:$bin\pcctl.exe" @common
 if ($LASTEXITCODE) { throw 'pcctl build failed' }
-Write-Output "built: $bin\ClaudePcControl.exe, $bin\pcctl.exe"
+& $csc /target:exe /main:ClaudePcControl.GhostMcp "/out:$bin\ghostmcp.exe" @common
+if ($LASTEXITCODE) { throw 'ghostmcp build failed' }
+Write-Output "built: ClaudePcControl.exe, pcctl.exe, ghostmcp.exe in $bin"

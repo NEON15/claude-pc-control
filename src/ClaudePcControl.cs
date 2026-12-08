@@ -40,6 +40,7 @@ namespace ClaudePcControl
         public static string Quit { get { return System.IO.Path.Combine(Dir, "quit"); } }
         public static string Config { get { return System.IO.Path.Combine(Dir, "config.txt"); } }
         public static string Launching { get { return System.IO.Path.Combine(Dir, "launching"); } }
+        public static string Ghost { get { return System.IO.Path.Combine(Dir, "ghost.txt"); } }
         public static string Log { get { return System.IO.Path.Combine(Dir, "overlay.log"); } }
         public static string ExeDir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
         public static string OverlayExe { get { return System.IO.Path.Combine(ExeDir, "ClaudePcControl.exe"); } }
@@ -318,10 +319,18 @@ namespace ClaudePcControl
         string lastFgName = "";
         bool lastFgSkip = true;
 
+        // ghost cursor (ghost-cursor MCP): drawn at its own position, never the real mouse
+        bool ghostMode;
+        int ghostX, ghostY;
+        double curGX = double.NaN, curGY = double.NaN;
+        UIElement ghostArrow, haloRing;
+        IntPtr ghostTop = IntPtr.Zero;
+        readonly HashSet<int> ownPids = new HashSet<int> { Process.GetCurrentProcess().Id };
+
         static readonly HashSet<string> WatchTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "screenshot", "zoom", "cursor_position", "list_granted_applications", "request_access",
-            "wait", "read_clipboard", "switch_display"
+            "wait", "read_clipboard", "switch_display", "monitors", "move"
         };
 
         public Overlay(Application app) { this.app = app; }
@@ -453,14 +462,35 @@ namespace ClaudePcControl
         void BuildHalo()
         {
             halo = MakeWindow(true);
-            halo.Width = 96; halo.Height = 96;
+            halo.Width = 150; halo.Height = 150;
             var root = new Grid { Opacity = 0 };
-            root.Children.Add(new Ellipse
+            haloRing = new Ellipse
             {
                 Width = 40, Height = 40, Stroke = new SolidColorBrush(Orange), StrokeThickness = 2.5,
                 Fill = new SolidColorBrush(A(Orange, 38)),
                 Effect = new DropShadowEffect { Color = Orange, BlurRadius = 10, ShadowDepth = 0, Opacity = 0.8 }
-            });
+            };
+            root.Children.Add(haloRing);
+            // ghost cursor: orange arrow whose tip sits at the window centre, plus a "Claude" tag
+            var arrow = new Canvas { Width = 150, Height = 150, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+            var path = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M0,0 L0,17 L4.5,12.8 L7.6,19.6 L10.4,18.4 L7.4,11.8 L13,11.6 Z"),
+                Fill = new SolidColorBrush(Orange), Stroke = new SolidColorBrush(Ink), StrokeThickness = 1.1,
+                RenderTransform = new ScaleTransform(1.5, 1.5),
+                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 6, ShadowDepth = 1.5, Opacity = 0.55 }
+            };
+            Canvas.SetLeft(path, 75); Canvas.SetTop(path, 75);
+            arrow.Children.Add(path);
+            var tag = new Border
+            {
+                Background = new SolidColorBrush(Orange), CornerRadius = new CornerRadius(5), Padding = new Thickness(6, 1, 6, 2),
+                Child = new TextBlock { Text = "Claude", Foreground = new SolidColorBrush(Ink), FontSize = 11, FontWeight = FontWeights.Bold, FontFamily = new FontFamily("Segoe UI") }
+            };
+            Canvas.SetLeft(tag, 98); Canvas.SetTop(tag, 104);
+            arrow.Children.Add(tag);
+            root.Children.Add(arrow);
+            ghostArrow = arrow;
             ripple = new Ellipse
             {
                 Width = 40, Height = 40, Stroke = new SolidColorBrush(Orange), StrokeThickness = 3,
@@ -597,7 +627,29 @@ namespace ClaudePcControl
             bool p = File.Exists(Paths.Paused);
             if (p != paused) { paused = p; ApplyPausedLook(); }
 
-            tool = ShortTool(KV.Get(s, "tool", ""));
+            string rawTool = KV.Get(s, "tool", "");
+            tool = ShortTool(rawTool);
+            bool gm = active && rawTool.IndexOf("ghost-cursor", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (gm)
+            {
+                var g = KV.Read(Paths.Ghost);
+                int gx, gy;
+                if (int.TryParse(KV.Get(g, "x", ""), out gx) && int.TryParse(KV.Get(g, "y", ""), out gy)) { ghostX = gx; ghostY = gy; }
+                else gm = false;
+            }
+            if (gm != ghostMode)
+            {
+                ghostMode = gm;
+                ghostArrow.Visibility = gm ? Visibility.Visible : Visibility.Collapsed;
+                haloRing.Visibility = gm ? Visibility.Collapsed : Visibility.Visible;
+                curGX = double.NaN;
+                lastFg = IntPtr.Zero;
+            }
+            if (ghostMode)
+            {
+                var top = Win.TopWindowAt(ghostX, ghostY, ownPids);
+                if (top != IntPtr.Zero) ghostTop = top;
+            }
             if (seq != lastSeq)
             {
                 bool first = lastSeq < 0;
@@ -636,7 +688,8 @@ namespace ClaudePcControl
                 return;
             }
             bool watching = WatchTools.Contains(tool);
-            pillTitle.Text = watching ? "Claude is watching your screen" : "Claude is controlling your PC";
+            pillTitle.Text = ghostMode ? "Claude's ghost cursor is working here"
+                : watching ? "Claude is watching your screen" : "Claude is controlling your PC";
             double age = (DateTime.UtcNow - lastActionUtc).TotalSeconds;
             string when = age < 2 ? "now" : ((int)age) + "s ago";
             pillDetail.Text = (tool.Length > 0 ? tool.Replace('_', ' ') : "starting") + "  -  " + when;
@@ -726,7 +779,15 @@ namespace ClaudePcControl
         void Track()
         {
             Native.POINT c;
-            Native.GetCursorPos(out c);
+            if (ghostMode)
+            {
+                // glide toward the ghost target (ease-out), snap when close
+                if (double.IsNaN(curGX)) { curGX = ghostX; curGY = ghostY; }
+                curGX += (ghostX - curGX) * 0.22; curGY += (ghostY - curGY) * 0.22;
+                if (Math.Abs(ghostX - curGX) < 0.6 && Math.Abs(ghostY - curGY) < 0.6) { curGX = ghostX; curGY = ghostY; }
+                c.X = (int)Math.Round(curGX); c.Y = (int)Math.Round(curGY);
+            }
+            else Native.GetCursorPos(out c);
             var screen = WF.Screen.FromPoint(new SD.Point(c.X, c.Y));
             var b = screen.Bounds;
             if (b != monitor)
@@ -751,7 +812,7 @@ namespace ClaudePcControl
 
         void TrackForeground()
         {
-            IntPtr fg = Native.GetForegroundWindow();
+            IntPtr fg = ghostMode ? ghostTop : Native.GetForegroundWindow();
             if (fg != lastFg)
             {
                 lastFg = fg;
