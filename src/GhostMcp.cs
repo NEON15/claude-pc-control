@@ -23,7 +23,7 @@ namespace ClaudePcControl
 
     static class GhostMcp
     {
-        const string Version = "1.0.0";
+        const string Version = "1.1.0";
         const int MaxSide = 1280;
         static readonly JavaScriptSerializer J = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         static StreamWriter stdout;
@@ -152,6 +152,14 @@ namespace ClaudePcControl
         // ------------------------------------------------------------------ dispatch
         static object Call(string name, Dictionary<string, object> a)
         {
+            // Every tool except monitors goes through the shared gate here, inside the server,
+            // so Stop and the time limit apply to any agent that launches ghostmcp, hooks or not.
+            if (name != "monitors")
+            {
+                string block = Gate.Check();
+                if (block != null) throw new GhostError(block);
+                ShowOverlay(name);
+            }
             switch (name)
             {
                 case "monitors": return new object[] { Text(Monitors()) };
@@ -163,6 +171,22 @@ namespace ClaudePcControl
                 case "scroll": return new object[] { Text(Scroll(a)) };
                 default: throw new GhostError("unknown tool " + name);
             }
+        }
+
+        /// Shows the overlay (vignette, ghost arrow, Stop button) for this action. Claude Code's hook
+        /// already did this just before the call; other agents have no hook, so the server does it.
+        /// No overlay exe means no Stop button: refuse instead of acting unseen.
+        static void ShowOverlay(string name)
+        {
+            if (!File.Exists(Paths.OverlayExe))
+                throw new GhostError("Refused: the Claude PC Control overlay (" + Paths.OverlayExe + ") is missing, so the user would have no Stop button. Reinstall claude-pc-control.");
+            string tool = "mcp__ghost-cursor__" + name;
+            var s = KV.Read(Paths.State);
+            long ts; long.TryParse(KV.Get(s, "ts", "0"), out ts);
+            bool fresh = KV.Get(s, "active", "0") == "1" && KV.Get(s, "tool", "") == tool &&
+                         KV.Get(s, "phase", "") == "start" && TimeSpan.FromTicks(DateTime.UtcNow.Ticks - ts).TotalSeconds < 3;
+            if (!fresh) Hook.SetActive(tool, "ghostmcp");
+            Hook.EnsureOverlay();
         }
 
         static double Num(Dictionary<string, object> a, string k, double def)
@@ -257,9 +281,12 @@ namespace ClaudePcControl
             double sc = Scale(b);
             int fw = (int)Math.Round(b.Width * sc), fh = (int)Math.Round(b.Height * sc);
             string b64;
+            var allow = AllowedApps();
+            int hidden = 0;
             using (var full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb))
             {
                 using (var g = Graphics.FromImage(full)) g.CopyFromScreen(b.X, b.Y, 0, 0, b.Size);
+                if (allow != null) hidden = MaskDisallowed(full, b, allow);
                 using (var small = new Bitmap(fw, fh, PixelFormat.Format24bppRgb))
                 {
                     using (var g = Graphics.FromImage(small))
@@ -277,7 +304,8 @@ namespace ClaudePcControl
             int user = UserMonitor();
             string info = "Ghost monitor " + mon + " (" + s[mon].DeviceName + ", " + b.Width + "x" + b.Height + "). Frame " + fw + "x" + fh +
                           ": give x,y in this frame. Ghost cursor (orange arrow) at " + (int)((gx - b.X) * sc) + "," + (int)((gy - b.Y) * sc) + "." +
-                          (user == mon ? " The user's real cursor is on this monitor too: they may be working here." : " The user's real cursor is on monitor " + user + ".");
+                          (user == mon ? " The user's real cursor is on this monitor too: they may be working here." : " The user's real cursor is on monitor " + user + ".") +
+                          (allow != null ? " Only allowed apps are shown (allow_apps: " + string.Join(", ", allow) + "); " + hidden + " other window(s) and anything outside allowed windows are hatched out." : "");
             return new object[] { Text(info), new Dictionary<string, object> { { "type", "image" }, { "data", b64 }, { "mimeType", "image/jpeg" } } };
         }
 
@@ -305,11 +333,62 @@ namespace ClaudePcControl
             t.Cls = Win.Class(t.Child);
             if (Blocked.Contains(t.Proc))
                 throw new GhostError("Refused: the ghost cursor does not act in " + t.Proc + " (Claude's own window, system or credential prompts). Ask the user to do this step.");
+            var allow = AllowedApps();
+            if (allow != null && !allow.Contains(t.Proc))
+                throw new GhostError("Refused: " + t.Proc + " is not in allow_apps (" + Paths.Config + "). The ghost cursor only acts in allowed apps. Ask the user to add it or to do this step.");
             if (Browsers.Contains(t.Proc) && action != "move")
                 throw new GhostError("Refused: " + t.Proc + " is a browser. Use the Claude in Chrome tools for web pages; the ghost cursor treats browsers as read-only, like computer use.");
             if (ClickOnly.Contains(t.Proc) && (action == "type" || action == "key"))
                 throw new GhostError("Refused: " + t.Proc + " is a terminal or code editor; typing there is blocked (click-only, like computer use). Use the shell tools instead.");
             return t;
+        }
+
+        /// allow_apps in config.txt: comma-separated process names (spotify, notepad, explorer...).
+        /// null = not set, every app is allowed (the tier rules above still apply).
+        static HashSet<string> AllowedApps()
+        {
+            string v = KV.Get(KV.Read(Paths.Config), "allow_apps", "").Trim();
+            if (v.Length == 0) return null;
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var part in v.Split(','))
+            {
+                string p = part.Trim();
+                if (p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) p = p.Substring(0, p.Length - 4);
+                if (p.Length > 0) set.Add(p);
+            }
+            return set;
+        }
+
+        /// Paints over every part of the monitor that is not an allowed app's visible window
+        /// (other apps, and the desktop and taskbar unless explorer is allowed). Returns how many
+        /// windows were hidden. Overlay windows are skipped: they are excluded from capture anyway.
+        static int MaskDisallowed(Bitmap full, Rectangle b, HashSet<string> allow)
+        {
+            int hidden = 0;
+            var covered = new Region(); covered.MakeEmpty();
+            var shown = new Region(); shown.MakeEmpty();
+            foreach (var w in Win.VisibleWindows(Win.OwnPids()))
+            {
+                var r = Rectangle.FromLTRB(w.Value.Left, w.Value.Top, w.Value.Right, w.Value.Bottom);
+                if (!r.IntersectsWith(b)) continue;
+                if (allow.Contains(Win.ProcName(w.Key)))
+                {
+                    var vis = new Region(r);
+                    vis.Exclude(covered);
+                    shown.Union(vis);
+                    vis.Dispose();
+                }
+                else hidden++;
+                covered.Union(r);
+            }
+            var mask = new Region(b);
+            mask.Exclude(shown);
+            mask.Translate(-b.X, -b.Y);
+            using (var g = Graphics.FromImage(full))
+            using (var br = new HatchBrush(HatchStyle.WideUpwardDiagonal, Color.FromArgb(0x2A, 0x26, 0x22), Color.FromArgb(0x1C, 0x19, 0x16)))
+                g.FillRegion(br, mask);
+            mask.Dispose(); covered.Dispose(); shown.Dispose();
+            return hidden;
         }
 
         static string Describe(Target t)

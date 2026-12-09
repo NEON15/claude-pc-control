@@ -52,7 +52,7 @@ All overlay windows are excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`),
 
 ## Rules for Claude during computer use
 1. Nothing to start: the PreToolUse hook shows the overlay. Do not run `pcctl on` before computer use.
-2. If a computer-use call fails with "The user took back control of the PC...", **stop all computer-use actions this turn**. Say what you were about to do and ask how to continue. Never run `pcctl resume` yourself, never delete the `paused` file, and never edit the hooks to get around it: Stop is the user's kill switch. It unlocks when the user sends a new message or clicks Resume.
+2. If a computer-use or ghost-cursor call fails with "The user took back control of the PC...", "control has run for longer than the time limit" or "its safety check failed", **stop all computer-use and ghost-cursor actions this turn**. Say what you were about to do and ask how to continue. Never run `pcctl resume` yourself, never delete the `paused` or `run.txt` files, never change `max_run` or `allow_apps`, and never edit the hooks to get around it: Stop is the user's kill switch. It unlocks when the user sends a new message or clicks Resume.
 3. Do not press Ctrl+Alt+Backspace or click the tray icon yourself.
 
 ## Files
@@ -70,7 +70,12 @@ All overlay windows are excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`),
 
 ## Settings (`%USERPROFILE%\.claude\pc-control\config.txt`, read at overlay start; `pcctl quit` to apply)
 - `capture=0` (default) hides the overlay from screenshots. `capture=1` makes it visible to screenshots, for testing or screen-recording a demo.
-- `timeout=120` failsafe: hide when no computer-use call for this many seconds even if the Stop hook never ran.
+- `timeout=120` failsafe: hide when no computer-use call for this many seconds even if the Stop hook never ran. A gap this long also ends a run for `max_run`.
+- `max_run=600` (read on every action): continuous control longer than this many seconds pauses itself (`paused: yes (time)`) until the user sends a message or clicks Resume. `0` = no limit.
+- `allow_apps=` (read on every action, empty = all): comma-separated process names, e.g. `spotify,notepad,explorer`. Ghost screenshots hatch out everything else, and ghost actions in other apps are refused. Does not affect computer use.
+
+## Safety gate (v0.2.0)
+One check (`Gate.Check` in `ClaudePcControl.cs`) runs in the `pcctl hook pre` hook and inside `ghostmcp.exe` before every tool except `monitors`, so Stop, `max_run` and `allow_apps` hold for any agent that launches the server (Codex, Gemini...), not only Claude Code. It fails closed: an error while checking blocks the action. `ghostmcp.exe` also starts the overlay for each action, and refuses to act if the overlay exe is missing.
 
 ## Test it
 ```

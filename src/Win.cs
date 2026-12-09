@@ -54,6 +54,32 @@ namespace ClaudePcControl
             return found;
         }
 
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out Native.RECT v, int size);
+
+        /// Visible top-level windows, topmost first, with their on-screen bounds (DWM frame, no
+        /// invisible resize borders). Same filters as TopWindowAt: minimized, cloaked and
+        /// click-through windows are skipped, as are the excluded pids.
+        public static List<KeyValuePair<IntPtr, Native.RECT>> VisibleWindows(HashSet<int> exclude)
+        {
+            var list = new List<KeyValuePair<IntPtr, Native.RECT>>();
+            EnumWindows((h, l) =>
+            {
+                if (!IsWindowVisible(h) || IsIconic(h)) return true;
+                if ((GetWindowLong(h, -20) & 0x20) != 0) return true;
+                int cloaked;
+                if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (exclude != null && exclude.Contains((int)pid)) return true;
+                Native.RECT r;
+                if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(Native.RECT))) != 0 && !GetWindowRect(h, out r)) return true;
+                if (r.Right <= r.Left || r.Bottom <= r.Top) return true;
+                list.Add(new KeyValuePair<IntPtr, Native.RECT>(h, r));
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
         /// Deepest visible, enabled child window of h under the screen point.
         public static IntPtr DeepestChild(IntPtr h, int x, int y)
         {

@@ -42,6 +42,7 @@ namespace ClaudePcControl
         public static string Launching { get { return System.IO.Path.Combine(Dir, "launching"); } }
         public static string Ghost { get { return System.IO.Path.Combine(Dir, "ghost.txt"); } }
         public static string Log { get { return System.IO.Path.Combine(Dir, "overlay.log"); } }
+        public static string Run { get { return System.IO.Path.Combine(Dir, "run.txt"); } }
         public static string ExeDir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
         public static string OverlayExe { get { return System.IO.Path.Combine(ExeDir, "ClaudePcControl.exe"); } }
         public const string MutexName = "Local\\ClaudePcControlOverlay";
@@ -70,10 +71,20 @@ namespace ClaudePcControl
             var sb = new StringBuilder();
             foreach (var kv in d) sb.Append(kv.Key).Append('=').Append(kv.Value).Append('\n');
             sb.Append("end=1\n");
-            string tmp = path + ".tmp";
+            // Per-process temp name: the hook, the overlay and ghostmcp may write at the same moment.
+            string tmp = path + "." + Process.GetCurrentProcess().Id + ".tmp";
             File.WriteAllText(tmp, sb.ToString());
-            if (File.Exists(path)) File.Replace(tmp, path, null);
-            else File.Move(tmp, path);
+            for (int i = 0; ; i++)
+            {
+                try
+                {
+                    if (File.Exists(path)) File.Replace(tmp, path, null);
+                    else File.Move(tmp, path);
+                    return;
+                }
+                catch (IOException) { if (i >= 4) { try { File.Delete(tmp); } catch { } throw; } Thread.Sleep(15); }
+                catch (UnauthorizedAccessException) { if (i >= 4) { try { File.Delete(tmp); } catch { } throw; } Thread.Sleep(15); }
+            }
         }
 
         public static string Get(Dictionary<string, string> d, string k, string def)
@@ -101,8 +112,8 @@ namespace ClaudePcControl
                         Console.WriteLine("overlay on");
                         return 0;
                     case "off": Hook.SetInactive(); Console.WriteLine("overlay off"); return 0;
-                    case "pause": File.WriteAllText(Paths.Paused, DateTime.Now.ToString("o")); Console.WriteLine("paused"); return 0;
-                    case "resume": if (File.Exists(Paths.Paused)) File.Delete(Paths.Paused); Console.WriteLine("resumed"); return 0;
+                    case "pause": Gate.Pause("user"); Console.WriteLine("paused"); return 0;
+                    case "resume": Gate.CheckIn(); Console.WriteLine("resumed"); return 0;
                     case "quit": File.WriteAllText(Paths.Quit, "1"); Console.WriteLine("quit requested"); return 0;
                     case "status": return Status();
                     case "overlay": return RunOverlay();
@@ -113,9 +124,19 @@ namespace ClaudePcControl
             }
             catch (Exception ex)
             {
-                // A hook must never break Claude's tools: report and let the call through.
-                try { Console.Error.WriteLine("pc-control: " + ex.Message); } catch { }
-                return mode == "hook" ? 0 : 1;
+                // Fail closed: if the pre-action check itself breaks, the action is blocked.
+                // The other hook events (post, stop, prompt) only update the overlay, so they let Claude go on.
+                bool pre = mode == "hook" && args.Length > 1 && args[1].ToLowerInvariant() == "pre";
+                try
+                {
+                    Console.Error.WriteLine(pre
+                        ? "Claude PC Control blocked this action because its safety check failed (" + ex.Message + "). " +
+                          "Do not retry computer-use actions this turn; tell the user the check failed and ask them to run 'pcctl status'."
+                        : "pc-control: " + ex.Message);
+                }
+                catch { }
+                if (mode == "hook") return pre ? 2 : 0;
+                return 1;
             }
         }
 
@@ -128,7 +149,9 @@ namespace ClaudePcControl
             Console.WriteLine("overlay running: " + (running ? "yes" : "no"));
             Console.WriteLine("active: " + KV.Get(s, "active", "0") + "  tool: " + KV.Get(s, "tool", "-") +
                               "  at: " + KV.Get(s, "time", "-"));
-            Console.WriteLine("paused: " + (File.Exists(Paths.Paused) ? "yes" : "no"));
+            Console.WriteLine("paused: " + (File.Exists(Paths.Paused) ? "yes (" + Gate.PauseReason() + ")" : "no"));
+            var cfg = KV.Read(Paths.Config);
+            Console.WriteLine("max run: " + Gate.MaxRunSec(cfg) + " s  allow_apps: " + KV.Get(cfg, "allow_apps", "(all)"));
             Console.WriteLine("state dir: " + Paths.Dir);
             return 0;
         }
@@ -157,12 +180,103 @@ namespace ClaudePcControl
         }
     }
 
+    // ---------------------------------------------------------------- safety gate
+    // One check shared by the Claude hook (pcctl hook pre) and ghostmcp.exe itself, so Stop and the
+    // run time limit hold for any agent that drives ghostmcp, with or without Claude Code's hooks.
+    // Fails closed: any error while checking blocks the action.
+    static class Gate
+    {
+        public const int DefaultMaxRun = 600;
+
+        public static int MaxRunSec(Dictionary<string, string> cfg)
+        {
+            int t;
+            return int.TryParse(KV.Get(cfg, "max_run", DefaultMaxRun.ToString()), out t) && t >= 0 ? t : DefaultMaxRun;
+        }
+
+        static int IdleSec(Dictionary<string, string> cfg)
+        {
+            int t;
+            return int.TryParse(KV.Get(cfg, "timeout", "120"), out t) && t >= 10 ? t : 120;
+        }
+
+        public static string PauseReason()
+        {
+            try
+            {
+                string text = File.ReadAllText(Paths.Paused);
+                var m = Regex.Match(text, "reason=(\\w+)");
+                return m.Success ? m.Groups[1].Value : "user";
+            }
+            catch { return "user"; }
+        }
+
+        public static void Pause(string reason)
+        {
+            Directory.CreateDirectory(Paths.Dir);
+            File.WriteAllText(Paths.Paused, "reason=" + reason + "\ntime=" + DateTime.Now.ToString("o") + "\n");
+        }
+
+        /// The user is present (new message, Resume): unlock and restart the run clock.
+        public static void CheckIn()
+        {
+            if (File.Exists(Paths.Paused)) File.Delete(Paths.Paused);
+            try { File.Delete(Paths.Run); } catch { }
+        }
+
+        static string Blocked(string reason)
+        {
+            if (reason == "time")
+                return "Claude PC Control blocked this action: control has run for longer than the time limit (max_run in " +
+                       Paths.Config + ") without the user checking in. Do not retry any computer-use or ghost-cursor action this turn; " +
+                       "tell the user what you were doing and ask them to send a new message or click Resume to continue.";
+            return Hook.PausedMessage;
+        }
+
+        /// null = allowed. Otherwise the message to return to the agent; the action must not run.
+        public static string Check()
+        {
+            try
+            {
+                Directory.CreateDirectory(Paths.Dir);
+                if (File.Exists(Paths.Paused)) return Blocked(PauseReason());
+
+                var cfg = KV.Read(Paths.Config);
+                int maxRun = MaxRunSec(cfg), idle = IdleSec(cfg);
+                long now = DateTime.UtcNow.Ticks;
+                var r = KV.Read(Paths.Run);
+                long start, last;
+                long.TryParse(KV.Get(r, "start", "0"), out start);
+                long.TryParse(KV.Get(r, "last", "0"), out last);
+                // A gap longer than the idle timeout ends a run; the next action starts a new one.
+                if (start <= 0 || last <= 0 || TimeSpan.FromTicks(now - last).TotalSeconds > idle) start = now;
+                if (maxRun > 0 && TimeSpan.FromTicks(now - start).TotalSeconds > maxRun)
+                {
+                    Pause("time");
+                    return Blocked("time");
+                }
+                r["start"] = start.ToString();
+                r["last"] = now.ToString();
+                r.Remove("end");
+                KV.Write(Paths.Run, r);
+                // Re-check after the write: Stop pressed during the check still wins.
+                if (File.Exists(Paths.Paused)) return Blocked(PauseReason());
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return "Claude PC Control blocked this action because its safety check failed (" + ex.Message + "). " +
+                       "Do not retry computer-use or ghost-cursor actions this turn; tell the user and ask them to run 'pcctl status'.";
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- hook + CLI
     static class Hook
     {
         public const string PausedMessage =
             "The user took back control of the PC with the Claude PC Control overlay (Stop button or Ctrl+Alt+Backspace). " +
-            "This computer-use action was blocked. Do not retry any computer-use action this turn; " +
+            "This computer-use or ghost-cursor action was blocked. Do not retry any computer-use or ghost-cursor action this turn; " +
             "tell the user what you were about to do and ask how to continue. Control unlocks when the user sends a new message or clicks Resume.";
 
         public static int Run(string evt)
@@ -175,14 +289,17 @@ namespace ClaudePcControl
             switch (evt)
             {
                 case "pre":
-                    if (File.Exists(Paths.Paused))
                     {
-                        Console.Error.WriteLine(PausedMessage);
-                        return 2; // blocks the tool call; stderr goes back to Claude
+                        string block = Gate.Check();
+                        if (block != null)
+                        {
+                            Console.Error.WriteLine(block);
+                            return 2; // blocks the tool call; stderr goes back to Claude
+                        }
+                        SetActive(tool, session);
+                        EnsureOverlay();
+                        return 0;
                     }
-                    SetActive(tool, session);
-                    EnsureOverlay();
-                    return 0;
                 case "post":
                     {
                         var s = KV.Read(Paths.State);
@@ -198,8 +315,9 @@ namespace ClaudePcControl
                     SetInactive();
                     return 0;
                 case "prompt":
-                    // The user is back at the keyboard: a new message unlocks a paused session.
-                    if (File.Exists(Paths.Paused)) File.Delete(Paths.Paused);
+                    // The user is back at the keyboard: a new message unlocks a paused session
+                    // and restarts the run time limit.
+                    Gate.CheckIn();
                     return 0;
                 default:
                     return 0;
@@ -604,8 +722,8 @@ namespace ClaudePcControl
         {
             try
             {
-                if (p) File.WriteAllText(Paths.Paused, DateTime.Now.ToString("o"));
-                else if (File.Exists(Paths.Paused)) File.Delete(Paths.Paused);
+                if (p) Gate.Pause("user");
+                else Gate.CheckIn();
             }
             catch { }
             Poll();
